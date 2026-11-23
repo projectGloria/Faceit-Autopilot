@@ -5,6 +5,9 @@ const FA_DEFAULTS = {
   acceptDelay: 2,        // seconds
   autoBan: true,
   banDelay: 3,           // seconds
+  autoCopyConnect: true, // copy server connect link when map veto finishes
+  autoConnect: true,     // press Connect automatically if < 1:00 remains
+  connectDelay: 10,      // countdown seconds before auto-connect clicks
   matchSound: true,      // play a chime when the "Match ready" dialog appears
   soundFile: "",         // file name in /sounds, "" = built-in chime
   soundStart: 0,         // seconds into the custom sound to start (and loop back to)

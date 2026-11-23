@@ -35,11 +35,11 @@ function renderList() {
 
 faLoad().then((c) => {
   cfg = c;
-  for (const k of ["enabled", "autoAccept", "autoBan", "matchSound"]) {
+  for (const k of ["enabled", "autoAccept", "autoBan", "autoCopyConnect", "autoConnect", "matchSound"]) {
     $(k).checked = cfg[k];
     $(k).onchange = () => save({ [k]: $(k).checked });
   }
-  for (const k of ["acceptDelay", "banDelay"]) {
+  for (const k of ["acceptDelay", "banDelay", "connectDelay"]) {
     $(k).value = cfg[k];
     $(k).onchange = () => save({ [k]: Math.max(0, Number($(k).value) || 0) });
   }

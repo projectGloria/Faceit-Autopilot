@@ -10,9 +10,16 @@ const SEL = {
   // A map row whose ban button is clickable = it's our turn.
   vetoItem: 'div[data-testid="matchPreference"]:has(button:not([disabled]))',
   vetoName: 'div[class*="styles__MiddleSlotWrapper"] span[class*="styles__Name"]',
+  // Matchroom server connect link once map selection finishes.
+  connectLink: 'a[href^="steam://"]',
 };
 
 const READY_RE = /match ready|match bereit|match prêt|partida lista|partida pronta|rozgrywka gotowa|матч найден|maç hazır/i;
+const CONNECT_BTN_RE = /^(connect(\s+to\s+server)?|verbinden|se connecter|conectar|połącz|подключиться|bağlan)$/i;
+const COPY_BTN_RE = /^(copy(\s+ip)?|kopieren|copier|copiar|kopiuj|копировать|kopyala)$/i;
+const CONNECT_CMD_RE = /\bconnect\s+[\w.-]+:\d+(?:\s*;\s*password\s+\S+)?/i;
+const TIMER_EXACT_RE = /^(\d{1,2}):([0-5]\d)$/;
+const TIMER_RE = /\b(\d{1,2}):([0-5]\d)\b/;
 
 let cfg = { ...FA_DEFAULTS };
 let pending = null; // { el, timer, toast }
@@ -45,13 +52,36 @@ function toast(text, seconds, onCancel) {
   return { close };
 }
 
+// Brief non-blocking notification toast (e.g., clipboard copy confirmation).
+let noticeEl = null, noticeTimer = null;
+function notice(text, ms = 3500) {
+  clearTimeout(noticeTimer);
+  noticeEl?.remove();
+  const el = document.createElement("div");
+  el.style.cssText =
+    "position:fixed;right:20px;bottom:72px;z-index:2147483647;background:#1f1f22;color:#fff;" +
+    "border-left:4px solid #ff5500;padding:10px 14px;border-radius:6px;font:13px system-ui,sans-serif;" +
+    "box-shadow:0 6px 20px rgba(0,0,0,.4)";
+  el.textContent = text;
+  document.body.appendChild(el);
+  noticeEl = el;
+  noticeTimer = setTimeout(() => { el.remove(); if (noticeEl === el) noticeEl = null; }, ms);
+}
+
 // Schedule a click; cancel automatically if the button disappears/disables.
-function schedule(button, text, delaySec) {
+function schedule(button, text, delaySec, { onFire, onCancel } = {}) {
   if (pending && pending.el === button) return;
   cancelPending();
-  const t = toast(text, delaySec, () => { button.dataset.faSkip = "1"; cancelPending(); });
+  const t = toast(text, delaySec, () => {
+    button.dataset.faSkip = "1";
+    onCancel?.();
+    cancelPending();
+  });
   const timer = setTimeout(() => {
-    if (button.isConnected && !button.disabled) button.click();
+    if (button.isConnected && !button.disabled) {
+      onFire?.();
+      button.click();
+    }
     cancelPending();
   }, delaySec * 1000);
   pending = { el: button, timer, toast: t };
@@ -166,12 +196,201 @@ function checkBan() {
   return false;
 }
 
+// ---------- server connect: auto-copy & <1:00 auto-connect ----------
+const copiedRooms = new Set();    // rooms whose connect link we already copied
+const connectedRooms = new Set(); // rooms where auto-connect already fired or was cancelled
+let pendingCopy = null;           // { roomKey, text } waiting for tab focus if clipboard blocked
+
+function roomId() {
+  const m = location.pathname.match(/\/room\/([^/?#]+)/);
+  return m ? m[1] : null;
+}
+
+function parseSteamConnect(href) {
+  if (!href) return null;
+  let decoded = href;
+  try { decoded = decodeURIComponent(href); } catch { /* use raw href */ }
+  const direct = decoded.match(/steam:\/\/connect\/([^\s?#]+)/i);
+  if (direct) return `connect ${direct[1]}`;
+  const rungame = decoded.match(/\+connect\s+([^\s&]+)/i);
+  if (rungame) return `connect ${rungame[1]}`;
+  return null;
+}
+
+function findConnectInfo() {
+  if (!roomId()) return null;
+
+  // 1. Prefer the direct steam:// link (most reliable in FACEIT matchrooms).
+  let connectBtn = [...document.querySelectorAll(SEL.connectLink)]
+    .find((el) => el.offsetParent !== null && !el.disabled);
+
+  // 2. Fallback: visible "Connect" / "Connect to server" button outside nav/sidebar.
+  if (!connectBtn) {
+    connectBtn = [...document.querySelectorAll('button, a[role="button"]')]
+      .find((el) =>
+        el.offsetParent !== null &&
+        !el.disabled &&
+        !el.closest("nav, aside") &&
+        CONNECT_BTN_RE.test(el.textContent.trim())
+      ) || null;
+  }
+
+  let connectText = null;
+  let copyBtn = null;
+
+  // Search nearby ancestors of connectBtn for a "connect ip:port" string or Copy button.
+  if (connectBtn) {
+    let box = connectBtn.parentElement;
+    for (let depth = 0; box && box !== document.body && depth < 5; depth++, box = box.parentElement) {
+      if (!connectText) {
+        const m = box.textContent?.match(CONNECT_CMD_RE);
+        if (m) connectText = m[0].trim();
+        else {
+          for (const inp of box.querySelectorAll("input, textarea")) {
+            const im = inp.value?.match(CONNECT_CMD_RE);
+            if (im) { connectText = im[0].trim(); break; }
+          }
+        }
+      }
+      if (!copyBtn) {
+        copyBtn = [...box.querySelectorAll("button")].find((b) => {
+          if (b === connectBtn || b.disabled || b.offsetParent === null) return false;
+          const lbl = `${b.textContent.trim()} ${b.getAttribute("aria-label") || ""} ${b.title || ""}`;
+          return COPY_BTN_RE.test(b.textContent.trim()) || /\bcopy\b/i.test(lbl);
+        }) || null;
+      }
+      if (connectText && copyBtn) break;
+    }
+    if (!connectText && connectBtn.matches(SEL.connectLink)) {
+      connectText = parseSteamConnect(connectBtn.href) || connectBtn.href;
+    }
+  } else {
+    // Even before/without a connect button, check if a connect command is already shown.
+    const main = document.querySelector("main") || document.body;
+    const m = main.textContent?.match(CONNECT_CMD_RE);
+    if (m) connectText = m[0].trim();
+  }
+
+  if (!connectBtn && !connectText) return null;
+  return { connectBtn, connectText, copyBtn };
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch { /* fallback below */ }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function flushPendingCopy() {
+  if (!pendingCopy) return;
+  const item = pendingCopy;
+  const ok = await copyText(item.text);
+  if (ok && pendingCopy === item) {
+    pendingCopy = null;
+    copiedRooms.add(item.roomKey);
+    notice("Copied connect link to clipboard");
+  }
+}
+window.addEventListener("focus", flushPendingCopy);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) flushPendingCopy(); });
+
+function checkAutoCopy(info) {
+  if (!cfg.autoCopyConnect || !info) return;
+  const id = roomId();
+  if (!id) return;
+  const key = `${id}|${info.connectText || "btn"}`;
+  if (copiedRooms.has(key)) return;
+
+  if (info.connectText) {
+    // Mark optimistically to avoid duplicate async attempts; clear on failure.
+    copiedRooms.add(key);
+    copyText(info.connectText).then((ok) => {
+      if (ok) {
+        if (pendingCopy?.roomKey === key) pendingCopy = null;
+        notice("Copied connect link to clipboard");
+      } else {
+        copiedRooms.delete(key);
+        pendingCopy = { roomKey: key, text: info.connectText };
+      }
+    });
+  } else if (info.copyBtn) {
+    copiedRooms.add(key);
+    info.copyBtn.click();
+    notice("Copied connect link to clipboard");
+  }
+}
+
+function parseTimerFromEl(root) {
+  for (const el of root.querySelectorAll("*")) {
+    if (el.children.length > 0 || el.offsetParent === null) continue;
+    const txt = el.textContent?.trim();
+    if (!txt || txt.length > 16) continue;
+    const m = txt.match(TIMER_EXACT_RE);
+    if (m) return Number(m[1]) * 60 + Number(m[2]);
+  }
+  for (const el of root.querySelectorAll('[class*="Timer" i], [class*="Countdown" i], [data-testid*="timer" i], time')) {
+    if (el.offsetParent === null) continue;
+    const m = el.textContent?.trim().match(TIMER_RE);
+    if (m) return Number(m[1]) * 60 + Number(m[2]);
+  }
+  return null;
+}
+
+function getConnectTimerSec(connectBtn) {
+  let box = connectBtn.parentElement;
+  for (let depth = 0; box && box !== document.body && depth < 6; depth++, box = box.parentElement) {
+    const sec = parseTimerFromEl(box);
+    if (sec !== null) return sec;
+  }
+  const main = document.querySelector("main") || document.body;
+  for (const el of main.querySelectorAll('[class*="Timer" i], [class*="Countdown" i], [data-testid*="timer" i], time')) {
+    if (el.closest("nav, aside") || el.offsetParent === null) continue;
+    const m = el.textContent?.trim().match(TIMER_RE);
+    if (m) return Number(m[1]) * 60 + Number(m[2]);
+  }
+  return null;
+}
+
+function checkAutoConnect(info) {
+  if (!cfg.autoConnect || !info?.connectBtn) return false;
+  const id = roomId();
+  if (!id || connectedRooms.has(id)) return false;
+  const btn = info.connectBtn;
+  if (btn.disabled || btn.dataset.faSkip) return false;
+
+  const sec = getConnectTimerSec(btn);
+  if (sec === null || sec <= 0 || sec >= 60) return false;
+
+  const delay = Math.min(Math.max(0, Number(cfg.connectDelay) || 0), sec);
+  schedule(btn, "Pressing auto-connect", delay, {
+    onFire: () => { connectedRooms.add(id); btn.dataset.faSkip = "1"; },
+    onCancel: () => { connectedRooms.add(id); },
+  });
+  return true;
+}
+
 function scan() {
   if (!cfg.enabled) { stopCustom(true); return cancelPending(); }
   checkMatchSound();
+  const connectInfo = findConnectInfo();
+  checkAutoCopy(connectInfo);
   if (pending && (!pending.el.isConnected || pending.el.disabled)) cancelPending();
   if (pending) return;
-  checkAccept() || checkBan();
+  checkAccept() || checkBan() || checkAutoConnect(connectInfo);
 }
 
 let queued = false;
@@ -180,4 +399,10 @@ new MutationObserver(() => {
   queued = true;
   // setTimeout, not rAF: rAF is paused in background tabs.
   setTimeout(() => { queued = false; scan(); }, 0);
-}).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
+}).observe(document.documentElement, {
+  childList: true,
+  subtree: true,
+  characterData: true,
+  attributes: true,
+  attributeFilter: ["disabled", "href"],
+});
